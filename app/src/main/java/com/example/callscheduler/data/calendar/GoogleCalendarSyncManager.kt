@@ -33,6 +33,9 @@ class GoogleCalendarSyncManager(private val context: Context) {
     }
 
     suspend fun insertEventOrLaunchFallback(item: ActionItemEntity): CalendarSyncResult = withContext(Dispatchers.IO) {
+        com.example.callscheduler.ReviewRules.eventTimeError(item.startEpochMillis, item.endEpochMillis)?.let {
+            return@withContext CalendarSyncResult.Failed(it)
+        }
         if (hasCalendarPermissions()) {
             val directId = runCatching { insertEventToGoogleCalendarSync(item) }.getOrNull()
             if (directId != null && directId > 0L) {
@@ -55,7 +58,7 @@ class GoogleCalendarSyncManager(private val context: Context) {
 
     private fun insertEventToGoogleCalendarSync(item: ActionItemEntity): Long? {
         val calendarId = findPrimaryGoogleCalendarId() ?: return null
-        val startMillis = item.startEpochMillis ?: (System.currentTimeMillis() + 3600_000L)
+        val startMillis = requireNotNull(item.startEpochMillis) { "시작 날짜와 시간이 필요합니다." }
         val endMillis = item.endEpochMillis ?: (startMillis + 1800_000L)
 
         val values = ContentValues().apply {
@@ -91,7 +94,7 @@ class GoogleCalendarSyncManager(private val context: Context) {
     }
 
     fun launchCalendarInsertIntent(item: ActionItemEntity) {
-        val startMillis = item.startEpochMillis ?: (System.currentTimeMillis() + 3600_000L)
+        val startMillis = requireNotNull(item.startEpochMillis) { "시작 날짜와 시간이 필요합니다." }
         val endMillis = item.endEpochMillis ?: (startMillis + 1800_000L)
         val intent = Intent(Intent.ACTION_INSERT).apply {
             data = CalendarContract.Events.CONTENT_URI

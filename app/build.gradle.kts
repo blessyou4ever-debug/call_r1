@@ -12,28 +12,13 @@ android {
         minSdk = 26
         targetSdk = 34
         val runNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
-        versionCode = 350 + runNumber
-        versionName = "3.5.$runNumber"
-    }
-
-    signingConfigs {
-        create("release") {
-            storeFile = file("release-keystore.jks")
-            storePassword = System.getenv("KEYSTORE_PASSWORD") ?: "CallScheduler2026!"
-            keyAlias = System.getenv("KEY_ALIAS") ?: "callscheduler"
-            keyPassword = System.getenv("KEY_PASSWORD") ?: "CallScheduler2026!"
-            enableV1Signing = true
-            enableV2Signing = true
-            enableV3Signing = true
-        }
+        versionCode = 3600 + runNumber
+        versionName = "3.6-review.$runNumber"
     }
 
     buildTypes {
-        release {
-            isMinifyEnabled = false
-            isDebuggable = false
-            signingConfig = signingConfigs.getByName("release")
-        }
+        debug { applicationIdSuffix = ".review" }
+        release { isMinifyEnabled = false }
     }
 
     lint {
@@ -57,6 +42,7 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     val composeBom = platform("androidx.compose:compose-bom:2024.06.00")
     implementation(composeBom)
     implementation("androidx.core:core-ktx:1.13.1")

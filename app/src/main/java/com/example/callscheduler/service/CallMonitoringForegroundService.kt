@@ -20,6 +20,12 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.work.Constraints
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.workDataOf
 import com.example.callscheduler.data.local.datastore.AiSettingsDataStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -100,7 +106,7 @@ class CallMonitoringForegroundService : Service() {
             val existingWatermark = prefs.getLong(KEY_WATERMARK_MILLIS, 0L)
             val existingSeen = prefs.getStringSet(KEY_SEEN_PATHS, emptySet()) ?: emptySet()
 
-            if (!forceResetToNow && existingWatermark > 0L && existingSeen.isNotEmpty()) {
+            if (!forceResetToNow && existingWatermark > 0L) {
                 cachedWatermarkMillis = existingWatermark
                 inMemorySeenPaths.addAll(existingSeen)
                 return
@@ -260,12 +266,12 @@ class CallMonitoringForegroundService : Service() {
             val latestFile = candidates.maxByOrNull { it.lastModified() }
             if (latestFile != null) {
                 markFileAsSeen(appCtx, latestFile, advanceWatermark = false)
-                enqueueFileAnalysis(appCtx, latestFile.absolutePath, forceReprocess = true)
+                enqueueFileAnalysis(appCtx, latestFile.absolutePath, forceReprocess = true, automatic = false)
                 return latestFile.name
             }
             val safLatest = forceCopyLatestFromSafTree(appCtx)
             if (safLatest != null) {
-                enqueueFileAnalysis(appCtx, safLatest.absolutePath, forceReprocess = true)
+                enqueueFileAnalysis(appCtx, safLatest.absolutePath, forceReprocess = true, automatic = false)
                 return safLatest.name
             }
             return null
@@ -276,6 +282,8 @@ class CallMonitoringForegroundService : Service() {
          */
         fun scanMonitoredDirectoriesForNewFiles(context: Context): Boolean {
             val appCtx = context.applicationContext
+            val settings = AiSettingsDataStore(appCtx)
+            if (!settings.isMonitoringEnabled() || settings.getCurrentApiKey().isBlank()) return false
             ensureCacheLoaded(appCtx)
             if (cachedWatermarkMillis == 0L) {
                 initializeOrResetBaseline(appCtx, forceResetToNow = true)
@@ -299,9 +307,9 @@ class CallMonitoringForegroundService : Service() {
                 }.sortedByDescending { it.lastModified() }
 
                 for (file in recentCandidates.take(5)) {
-                    if (isReadyNewCallRecordingFile(appCtx, file)) {
-                        markFileAsSeen(appCtx, file, advanceWatermark = true)
-                        enqueueFileAnalysis(appCtx, file.absolutePath, forceReprocess = false)
+                    if (isReadyNewCallRecordingFile(appCtx, file) &&
+                        enqueueFileAnalysis(appCtx, file.absolutePath)) {
+                        markFileAsSeen(appCtx, file, advanceWatermark = false)
                         foundNew = true
                     }
                 }
@@ -359,19 +367,27 @@ class CallMonitoringForegroundService : Service() {
                                 pendingFileSizes[virtualKey] = Pair(size, now)
                             } else {
                                 pendingFileSizes.remove(virtualKey)
-                                currentSeen.add(virtualKey)
-                                cachedWatermarkMillis = maxOf(watermark, lastMod)
-                                seenChanged = true
                                 val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                                val targetFile = File(context.cacheDir, name)
-                                context.contentResolver.openInputStream(docUri)?.use { input ->
-                                    FileOutputStream(targetFile).use { output -> input.copyTo(output) }
-                                }
+                                // Use an app-private, stable copy; do not queue a half-written file.
+                                val unique = java.security.MessageDigest.getInstance("SHA-256")
+                                    .digest(docUri.toString().toByteArray()).take(12)
+                                    .joinToString("") { "%02x".format(it.toInt() and 255) }
+                                val safeName = File(name).name
+                                val directory = File(context.cacheDir, "call-queue/$unique").apply { mkdirs() }
+                                val targetFile = File(directory, safeName)
+                                val part = File.createTempFile("call-copy-", ".part", directory)
+                                try {
+                                    val input = context.contentResolver.openInputStream(docUri) ?: continue
+                                    input.use { source -> FileOutputStream(part).use { output -> source.copyTo(output) } }
+                                    if (part.length() != size || !part.renameTo(targetFile)) continue
+                                } finally { part.delete() }
                                 if (lastMod > 0L) {
                                     runCatching { targetFile.setLastModified(lastMod) }
                                 }
-                                if (targetFile.exists() && targetFile.length() > 512L) {
-                                    enqueueFileAnalysis(context, targetFile.absolutePath, forceReprocess = true)
+                                if (targetFile.exists() && targetFile.length() > 512L &&
+                                    enqueueFileAnalysis(context, targetFile.absolutePath)) {
+                                    currentSeen.add(virtualKey)
+                                    seenChanged = true
                                     triggeredAnalysis = true
                                 }
                             }
@@ -488,6 +504,8 @@ class CallMonitoringForegroundService : Service() {
             if (!isScanRunning.compareAndSet(false, true)) return false
             try {
                 val appCtx = context.applicationContext
+                val settings = AiSettingsDataStore(appCtx)
+                if (!settings.isMonitoringEnabled() || settings.getCurrentApiKey().isBlank()) return false
                 ensureCacheLoaded(appCtx)
                 if (cachedWatermarkMillis == 0L) {
                     initializeOrResetBaseline(appCtx, forceResetToNow = true)
@@ -530,11 +548,10 @@ class CallMonitoringForegroundService : Service() {
                             val name = if (nameIdx >= 0) cursor.getString(nameIdx) else ""
                             if (!path.isNullOrBlank() && isLikelyCallRecording(appCtx, path, name ?: "")) {
                                 val file = File(path)
-                                if (isReadyNewCallRecordingFile(appCtx, file)) {
-                                    markFileAsSeen(appCtx, file, advanceWatermark = true)
-                                    enqueueFileAnalysis(appCtx, file.absolutePath, forceReprocess = false)
+                                if (isReadyNewCallRecordingFile(appCtx, file) &&
+                                    enqueueFileAnalysis(appCtx, file.absolutePath)) {
+                                    markFileAsSeen(appCtx, file, advanceWatermark = false)
                                     foundAny = true
-                                    break
                                 }
                             }
                         }
@@ -566,12 +583,33 @@ class CallMonitoringForegroundService : Service() {
             return isCallFolderOrName
         }
 
-        fun enqueueFileAnalysis(context: Context, filePath: String, forceReprocess: Boolean = false) {
-            CallAnalysisRunner.triggerAnalysisNow(
-                context = context.applicationContext,
-                filePath = filePath,
-                forceReprocess = forceReprocess
-            )
+        fun enqueueFileAnalysis(
+            context: Context,
+            filePath: String,
+            forceReprocess: Boolean = false,
+            automatic: Boolean = true
+        ): Boolean {
+            val appContext = context.applicationContext
+            if (!automatic) {
+                CallAnalysisRunner.triggerAnalysisNow(appContext, filePath, forceReprocess = forceReprocess)
+                return true
+            }
+            return runCatching {
+                val file = File(filePath)
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest((filePath + "|" + file.lastModified() + "|" + file.length()).toByteArray())
+                    .joinToString("") { "%02x".format(it.toInt() and 255) }
+                val request = OneTimeWorkRequestBuilder<CallProcessWorker>()
+                    .setInputData(workDataOf("KEY_FILE_PATH" to filePath, "KEY_AUTO_MONITOR" to true))
+                    .addTag("gemini-auto-monitor")
+                    .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                    .build()
+                // Called on the monitor's IO dispatcher; only mark seen after WorkManager persists it.
+                WorkManager.getInstance(appContext)
+                    .enqueueUniqueWork("call-$digest", ExistingWorkPolicy.KEEP, request)
+                    .result.get(4, java.util.concurrent.TimeUnit.SECONDS)
+                true
+            }.getOrDefault(false)
         }
     }
 
@@ -600,6 +638,11 @@ class CallMonitoringForegroundService : Service() {
                 scheduleEventDrivenScan(applicationContext, delayMillis = 300L, isCallEndBurst = true)
             }
         }
+        if (!AiSettingsDataStore(this).isMonitoringEnabled()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (intent?.action == null) scheduleEventDrivenScan(applicationContext, isCallEndBurst = true)
         return START_STICKY
     }
 
@@ -621,7 +664,7 @@ class CallMonitoringForegroundService : Service() {
 
         val notification = NotificationCompat.Builder(this, MONITOR_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_call)
-            .setContentTitle("새 통화 녹음 절전 감지 중 (v3.5)")
+            .setContentTitle("새 통화 녹음 Gemini 감시 중")
             .setContentText(folderSummary)
             .setOngoing(true)
             .build()

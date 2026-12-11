@@ -32,7 +32,7 @@ class ActionEditBottomSheetActivity : ComponentActivity() {
 
         val dao = AppDatabase.getInstance(this).dao()
         val calendarManager = GoogleCalendarSyncManager(this)
-        val formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+        val formatter = com.example.callscheduler.ReviewRules.dateFormat
 
         setContent {
             MaterialTheme {
@@ -51,12 +51,13 @@ class ActionEditBottomSheetActivity : ComponentActivity() {
                         title = loaded.title
                         description = loaded.description
                         location = loaded.location ?: ""
-                        val startMillis = loaded.startEpochMillis ?: (System.currentTimeMillis() + 3600_000L)
-                        val endMillis = loaded.endEpochMillis ?: (startMillis + 3600_000L)
-                        val startLdt = LocalDateTime.ofInstant(Instant.ofEpochMilli(startMillis), ZoneId.systemDefault())
-                        startTimeText = startLdt.format(formatter)
-                        val diffMin = ((endMillis - startMillis) / 60_000L).coerceAtLeast(15L)
-                        durationMinutesText = diffMin.toString()
+                        val startMillis = loaded.startEpochMillis
+                        val endMillis = loaded.endEpochMillis
+                        startTimeText = startMillis?.let {
+                            LocalDateTime.ofInstant(Instant.ofEpochMilli(it), ZoneId.systemDefault()).format(formatter)
+                        }.orEmpty()
+                        durationMinutesText = if (startMillis != null && endMillis != null && endMillis > startMillis)
+                            ((endMillis - startMillis) / 60_000L).coerceAtLeast(1).toString() else "30"
                     } else {
                         finish()
                     }
@@ -111,13 +112,17 @@ class ActionEditBottomSheetActivity : ComponentActivity() {
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Button(onClick = {
                                     scope.launch {
-                                        val parsedStartMillis = runCatching {
-                                            LocalDateTime.parse(startTimeText.trim(), formatter)
-                                                .atZone(ZoneId.systemDefault())
-                                                .toInstant()
-                                                .toEpochMilli()
-                                        }.getOrNull() ?: current.startEpochMillis ?: System.currentTimeMillis()
-                                        val durationMin = durationMinutesText.toLongOrNull()?.coerceAtLeast(10L) ?: 60L
+                                        val parsedStartMillis = com.example.callscheduler.ReviewRules.parseStart(startTimeText, ZoneId.systemDefault())
+                                        if (parsedStartMillis == null) {
+                                            Toast.makeText(this@ActionEditBottomSheetActivity,
+                                                "시작 날짜와 시간을 올바르게 입력해 주세요.", Toast.LENGTH_LONG).show()
+                                            return@launch
+                                        }
+                                        val durationMin = durationMinutesText.toLongOrNull()?.takeIf { it in 1..1440 }
+                                        if (durationMin == null) {
+                                            Toast.makeText(this@ActionEditBottomSheetActivity, "소요 시간을 1~1440분으로 입력해 주세요.", Toast.LENGTH_LONG).show()
+                                            return@launch
+                                        }
                                         val parsedEndMillis = parsedStartMillis + durationMin * 60_000L
 
                                         val updated = current.copy(
@@ -138,7 +143,7 @@ class ActionEditBottomSheetActivity : ComponentActivity() {
                                                 ).show()
                                             }
                                             is CalendarSyncResult.LaunchedCalendarIntent -> {
-                                                dao.updateActionItem(updated)
+                                                dao.updateActionItem(updated.copy(status = "PENDING"))
                                                 Toast.makeText(
                                                     this@ActionEditBottomSheetActivity,
                                                     "캘린더 앱에서 일정을 저장해 주세요.",
@@ -151,6 +156,7 @@ class ActionEditBottomSheetActivity : ComponentActivity() {
                                                     "캘린더 등록 실패: ${syncResult.reason}",
                                                     Toast.LENGTH_LONG
                                                 ).show()
+                                                return@launch
                                             }
                                         }
                                         finish()

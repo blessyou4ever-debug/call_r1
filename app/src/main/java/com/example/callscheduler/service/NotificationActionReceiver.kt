@@ -24,6 +24,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 val dao = AppDatabase.getInstance(context).dao()
                 val item = dao.getActionItemById(actionId) ?: return@launch
 
+                if (item.status != "PENDING") return@launch
                 when (intent.action) {
                     ConfirmationNotificationHelper.ACTION_CONFIRM -> {
                         val calendarManager = GoogleCalendarSyncManager(context)
@@ -35,7 +36,6 @@ class NotificationActionReceiver : BroadcastReceiver() {
                                 }
                             }
                             is CalendarSyncResult.LaunchedCalendarIntent -> {
-                                dao.updateActionStatus(actionId, "CONFIRMED", null)
                                 withContext(Dispatchers.Main) {
                                     Toast.makeText(context, "캘린더 앱에서 저장 버튼을 눌러 완료해 주세요.", Toast.LENGTH_SHORT).show()
                                 }
@@ -44,6 +44,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                                 withContext(Dispatchers.Main) {
                                     Toast.makeText(context, "캘린더 등록 실패: ${syncResult.reason}", Toast.LENGTH_LONG).show()
                                 }
+                                return@launch
                             }
                         }
                     }

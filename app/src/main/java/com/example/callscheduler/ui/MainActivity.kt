@@ -31,7 +31,6 @@ import com.example.callscheduler.data.ai.CloudGeminiEngine
 import com.example.callscheduler.data.calendar.CalendarSyncResult
 import com.example.callscheduler.data.calendar.GoogleCalendarSyncManager
 import com.example.callscheduler.data.local.datastore.AiSettingsDataStore
-import com.example.callscheduler.data.local.datastore.EngineMode
 import com.example.callscheduler.data.local.db.ActionItemEntity
 import com.example.callscheduler.data.local.db.AppDatabase
 import com.example.callscheduler.data.local.db.CallRecordEntity
@@ -63,7 +62,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 val scope = rememberCoroutineScope()
-                val currentMode by settingsDataStore.engineModeFlow.collectAsState(initial = EngineMode.AUTO_FALLBACK)
+
+                var monitoringEnabled by remember { mutableStateOf(settingsDataStore.isMonitoringEnabled()) }
                 val apiKey by settingsDataStore.apiKeyFlow.collectAsState(initial = "")
                 val customCallDir by settingsDataStore.customCallDirFlow.collectAsState(initial = "")
                 val preferredModel by settingsDataStore.preferredModelFlow.collectAsState(initial = "gemini-2.5-flash-lite")
@@ -80,21 +80,26 @@ class MainActivity : ComponentActivity() {
 
                 val permissionLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions()
-                ) { grantMap ->
-                    CallMonitoringForegroundService.initializeOrResetBaseline(this, forceResetToNow = true)
-                    val serviceIntent = Intent(this, CallMonitoringForegroundService::class.java).apply {
-                        action = CallMonitoringForegroundService.ACTION_RESET_BASELINE
-                    }
-                    runCatching {
-                        ContextCompat.startForegroundService(this, serviceIntent)
-                    }
-                    val deniedCount = grantMap.values.count { !it }
-                    val msg = if (deniedCount == 0) {
-                        "실시간 감시를 시작했습니다. (과거 통화 녹음은 제외하고 지금부터 새로 끝나는 통화만 분석합니다)"
+                ) { _ ->
+                    val readPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+                        Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
+                    if (ContextCompat.checkSelfPermission(this, readPermission) != android.content.pm.PackageManager.PERMISSION_GRANTED &&
+                        settingsDataStore.getCustomTreeUri().isBlank()) {
+                        Toast.makeText(this, "녹음 접근 권한을 허용하거나 녹음 폴더를 선택해 주세요.", Toast.LENGTH_LONG).show()
                     } else {
-                        "감시 서비스를 시작했습니다. (과거 녹음은 제외되며, 일부 권한 거부 시 인텐트 연동 모드로 동작합니다)"
+                        settingsDataStore.setMonitoringEnabled(true)
+                        monitoringEnabled = true
+                        val started = runCatching {
+                            ContextCompat.startForegroundService(this, Intent(this, CallMonitoringForegroundService::class.java)
+                                .setAction(CallMonitoringForegroundService.ACTION_RESET_BASELINE))
+                        }.isSuccess
+                        if (!started) {
+                            settingsDataStore.setMonitoringEnabled(false)
+                            monitoringEnabled = false
+                        }
+                        Toast.makeText(this, if (started) "새 녹음의 Gemini 자동 분석을 켰습니다."
+                            else "감시를 시작하지 못했습니다.", Toast.LENGTH_LONG).show()
                     }
-                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                 }
 
                 val folderPickerLauncher = rememberLauncherForActivityResult(
@@ -136,8 +141,7 @@ class MainActivity : ComponentActivity() {
                                 CallAnalysisRunner.triggerAnalysisNow(
                                     context = this@MainActivity,
                                     filePath = copiedFile.absolutePath,
-                                    forceReprocess = true,
-                                    forceCloudOnly = false
+                                    forceReprocess = true
                                 )
                                 Toast.makeText(
                                     this@MainActivity,
@@ -153,8 +157,12 @@ class MainActivity : ComponentActivity() {
 
                 // 앱 실행 시 혹시 이전에 멈춰 있던 '⏳ 분석 진행 중...' 레코드가 있다면 1초 내에 자동 정상 복구!
                 LaunchedEffect(Unit) {
+                    if (settingsDataStore.isMonitoringEnabled() && settingsDataStore.getCurrentApiKey().isNotBlank()) {
+                        runCatching { ContextCompat.startForegroundService(this@MainActivity,
+                            Intent(this@MainActivity, CallMonitoringForegroundService::class.java)) }
+                    }
                     scope.launch {
-                        val cleaned = dao.cleanupStaleAnalyzingRecords()
+                        val cleaned = dao.cleanupStaleAnalyzingRecords(CallAnalysisRunner.activeFilePaths())
                         if (cleaned > 0) {
                             Toast.makeText(
                                 this@MainActivity,
@@ -196,8 +204,7 @@ class MainActivity : ComponentActivity() {
                                         onClick = {
                                             val perms = mutableListOf(
                                                 Manifest.permission.READ_CALENDAR,
-                                                Manifest.permission.WRITE_CALENDAR,
-                                                Manifest.permission.RECORD_AUDIO
+                                                Manifest.permission.WRITE_CALENDAR
                                             )
                                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                                 perms.add(Manifest.permission.READ_MEDIA_AUDIO)
@@ -205,11 +212,23 @@ class MainActivity : ComponentActivity() {
                                             } else {
                                                 perms.add(Manifest.permission.READ_EXTERNAL_STORAGE)
                                             }
-                                            permissionLauncher.launch(perms.toTypedArray())
+                                            if (apiKey.isBlank()) {
+                                                Toast.makeText(this@MainActivity, "먼저 아래 Gemini API 키를 등록해 주세요.", Toast.LENGTH_LONG).show()
+                                            } else permissionLauncher.launch(perms.toTypedArray())
                                         },
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Text("권한 허용 및 새 통화만 실시간 감시 시작 (과거 녹음 제외)")
+                                        Text("권한 허용 및 Gemini 자동 감시 시작")
+                                    }
+                                    Text("감시를 켜면 새 녹음을 Gemini로 보내 분석합니다. 켜 둔 경우 재부팅 후 감시를 복구합니다.",
+                                        style = MaterialTheme.typography.bodySmall)
+                                    if (monitoringEnabled) {
+                                        OutlinedButton(onClick = {
+                                            settingsDataStore.setMonitoringEnabled(false)
+                                            monitoringEnabled = false
+                                            stopService(Intent(this@MainActivity, CallMonitoringForegroundService::class.java))
+                                            androidx.work.WorkManager.getInstance(this@MainActivity).cancelAllWorkByTag("gemini-auto-monitor")
+                                        }) { Text("자동 감시 중지") }
                                     }
 
                                     OutlinedButton(
@@ -398,17 +417,8 @@ class MainActivity : ComponentActivity() {
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Text("3. AI 음성 인식(STT) 및 일정 추출 모드", style = MaterialTheme.typography.titleMedium)
-                                    EngineMode.values().forEach { mode ->
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            RadioButton(
-                                                selected = (currentMode == mode),
-                                                onClick = { scope.launch { settingsDataStore.setEngineMode(mode) } }
-                                            )
-                                            Text(text = mode.label)
-                                        }
-                                    }
-
-                                    if (currentMode != EngineMode.ON_DEVICE) {
+                                    Text("Gemini API 전용 · 분석 시 녹음과 전사문을 Google Gemini로 보냅니다. 내장 음성 인식은 사용하지 않습니다.")
+                                    if (true) {
                                         Text(
                                             "현재 우선 호출 모델: ${preferredModel} (429 쿼터 초과 시 타 세대 모델로 0.1초 즉시 우회)",
                                             style = MaterialTheme.typography.labelMedium
@@ -416,7 +426,8 @@ class MainActivity : ComponentActivity() {
                                         OutlinedTextField(
                                             value = apiKeyInput,
                                             onValueChange = { apiKeyInput = it },
-                                            label = { Text("Gemini API Key (무료 쿼터 여유 모델 자동 탐색)") },
+                                            label = { Text("Gemini API 키") },
+                                            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                                             modifier = Modifier.fillMaxWidth(),
                                             singleLine = true
                                         )
@@ -424,8 +435,8 @@ class MainActivity : ComponentActivity() {
                                             Button(
                                                 onClick = {
                                                     scope.launch {
-                                                        settingsDataStore.setGeminiApiKey(apiKeyInput)
-                                                        Toast.makeText(this@MainActivity, "API 키가 저장 및 자동 백업되었습니다.", Toast.LENGTH_SHORT).show()
+                                                        val saved = settingsDataStore.setGeminiApiKey(apiKeyInput)
+                                                        Toast.makeText(this@MainActivity, if (saved) "API 키 설정을 저장했습니다." else "API 키를 안전하게 저장하지 못했습니다.", Toast.LENGTH_SHORT).show()
                                                     }
                                                 },
                                                 modifier = Modifier.weight(1f)
@@ -435,7 +446,7 @@ class MainActivity : ComponentActivity() {
                                             FilledTonalButton(
                                                 onClick = {
                                                     scope.launch {
-                                                        settingsDataStore.setGeminiApiKey(apiKeyInput)
+                                                        if (!settingsDataStore.setGeminiApiKey(apiKeyInput) || apiKeyInput.isBlank()) return@launch
                                                         isDiagnosingApi = true
                                                         apiDiagnosticReport = "세대별 모델(2.5-lite / 2.0-flash / 3.x / 1.5) 중 할당량이 남은 모델을 찾는 중입니다..."
                                                         val res = cloudDiagnosticEngine.diagnoseApiConnection(apiKeyInput)
@@ -466,7 +477,7 @@ class MainActivity : ComponentActivity() {
                                     }
 
                                     HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                                    Text("환경설정(API 키 · 폴더 경로 · 모드) 원클릭 백업 및 복원", style = MaterialTheme.typography.labelLarge)
+                                    Text("환경설정 백업 및 복원 (API 키 제외)", style = MaterialTheme.typography.labelLarge)
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         OutlinedButton(
                                             onClick = {
@@ -475,7 +486,7 @@ class MainActivity : ComponentActivity() {
                                                 cm.setPrimaryClip(ClipData.newPlainText("CallSchedulerSettings", json))
                                                 Toast.makeText(
                                                     this@MainActivity,
-                                                    "현재 환경설정(API 키·경로·모드)이 클립보드에 복사되었습니다.",
+                                                    "현재 환경설정이 복사되었습니다. API 키는 포함되지 않았습니다.",
                                                     Toast.LENGTH_LONG
                                                 ).show()
                                             },
@@ -492,7 +503,7 @@ class MainActivity : ComponentActivity() {
                                                         reloadMonitoringDirectories(this@MainActivity)
                                                         Toast.makeText(
                                                             this@MainActivity,
-                                                            "클립보드에서 환경설정을 모두 복원했습니다!",
+                                                            "환경설정을 복원했습니다. API 키는 변경되지 않았습니다.",
                                                             Toast.LENGTH_LONG
                                                         ).show()
                                                     } else {
@@ -551,7 +562,6 @@ class MainActivity : ComponentActivity() {
                                                 Toast.makeText(this@MainActivity, "구글 캘린더에 즉시 등록되었습니다.", Toast.LENGTH_SHORT).show()
                                             }
                                             is CalendarSyncResult.LaunchedCalendarIntent -> {
-                                                dao.updateActionStatus(item.id, "CONFIRMED", null)
                                                 Toast.makeText(this@MainActivity, "캘린더 앱에서 저장 버튼을 눌러 완료해 주세요.", Toast.LENGTH_SHORT).show()
                                             }
                                             is CalendarSyncResult.Failed -> {
@@ -599,25 +609,23 @@ class MainActivity : ComponentActivity() {
                                                             enqueueReprocessCallRecord(
                                                                 context = this@MainActivity,
                                                                 filePath = rec.filePath,
-                                                                existingRecordId = rec.id,
-                                                                overrideMode = EngineMode.ON_DEVICE,
-                                                                forceCloudOnly = false
+                                                                existingRecordId = rec.id
                                                             )
                                                         }
                                                     }
                                                     Toast.makeText(
                                                         this@MainActivity,
-                                                        "실패 항목 ${count}건을 16kHz 초고속 내장 STT로 즉시 재분석합니다.",
+                                                        "실패 항목 ${count}건을 Gemini API로 다시 분석합니다.",
                                                         Toast.LENGTH_SHORT
                                                     ).show()
                                                 }
                                             ) {
-                                                Text("내장 엔진 일괄 재분석 (${retryableRecords.size}건)")
+                                                Text("Gemini 일괄 재시도 (${retryableRecords.size}건)")
                                             }
                                         }
                                     }
                                     Text(
-                                        "이제 과거 녹음 파일은 자동으로 불러오지 않으며, 방금 끝난 새 통화나 수동 선택한 녹음만 3~6초 내에 분석합니다.",
+                                        "이제 과거 녹음 파일은 자동으로 불러오지 않으며, 새 통화와 수동 선택한 녹음을 Gemini로 분석합니다.",
                                         style = MaterialTheme.typography.bodySmall
                                     )
                                 }
@@ -630,35 +638,11 @@ class MainActivity : ComponentActivity() {
                                             enqueueReprocessCallRecord(
                                                 context = this@MainActivity,
                                                 filePath = rec.filePath,
-                                                existingRecordId = rec.id,
-                                                overrideMode = EngineMode.CLOUD_API,
-                                                forceCloudOnly = true
+                                                existingRecordId = rec.id
                                             )
                                             Toast.makeText(
                                                 this@MainActivity,
                                                 "${rec.contactName} 통화 녹음을 여유 쿼터 Gemini 모델로 즉시 재시도합니다...",
-                                                Toast.LENGTH_SHORT
-                                            ).show()
-                                        } else {
-                                            Toast.makeText(
-                                                this@MainActivity,
-                                                "원본 녹음 파일을 찾을 수 없습니다: ${rec.filePath}",
-                                                Toast.LENGTH_LONG
-                                            ).show()
-                                        }
-                                    },
-                                    onRetryOnDevice = {
-                                        if (File(rec.filePath).exists()) {
-                                            enqueueReprocessCallRecord(
-                                                context = this@MainActivity,
-                                                filePath = rec.filePath,
-                                                existingRecordId = rec.id,
-                                                overrideMode = EngineMode.ON_DEVICE,
-                                                forceCloudOnly = false
-                                            )
-                                            Toast.makeText(
-                                                this@MainActivity,
-                                                "${rec.contactName} 통화 녹음을 16kHz 내장 엔진으로 즉시 재분석합니다...",
                                                 Toast.LENGTH_SHORT
                                             ).show()
                                         } else {
@@ -703,22 +687,18 @@ class MainActivity : ComponentActivity() {
     private fun enqueueReprocessCallRecord(
         context: Context,
         filePath: String,
-        existingRecordId: Long?,
-        overrideMode: EngineMode?,
-        forceCloudOnly: Boolean
+        existingRecordId: Long?
     ) {
         CallAnalysisRunner.triggerAnalysisNow(
             context = context.applicationContext,
             filePath = filePath,
             forceReprocess = true,
-            forceCloudOnly = forceCloudOnly,
-            existingRecordId = existingRecordId,
-            overrideMode = overrideMode
+            existingRecordId = existingRecordId
         )
     }
 
     private fun reloadMonitoringDirectories(context: Context) {
-        CallMonitoringForegroundService.initializeOrResetBaseline(context, forceResetToNow = true)
+        if (!AiSettingsDataStore(context).isMonitoringEnabled()) return
         val serviceIntent = Intent(context, CallMonitoringForegroundService::class.java).apply {
             action = CallMonitoringForegroundService.ACTION_RELOAD_DIRS
         }
@@ -821,8 +801,7 @@ fun ActionItemCard(
 @Composable
 fun CallRecordLogCard(
     record: CallRecordEntity,
-    onRetryGeminiApi: () -> Unit,
-    onRetryOnDevice: () -> Unit
+    onRetryGeminiApi: () -> Unit
 ) {
     val dateFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.KOREA) }
     val isAnalyzing = record.engineUsed.startsWith("⏳")
@@ -847,15 +826,10 @@ fun CallRecordLogCard(
             ) {
                 Button(
                     onClick = onRetryGeminiApi,
+                    enabled = !isAnalyzing,
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text(if (isAnalyzing) "⚡ 강제 취소 후 Gemini 재시도" else "Gemini API로 재시도")
-                }
-                OutlinedButton(
-                    onClick = onRetryOnDevice,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text(if (isAnalyzing) "내장 엔진 재시작" else "내장 엔진으로 재분석")
+                    Text(if (isAnalyzing) "분석 진행 중" else "Gemini API로 재시도")
                 }
             }
         }
