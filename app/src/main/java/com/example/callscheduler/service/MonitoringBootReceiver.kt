@@ -24,6 +24,11 @@ class MonitoringBootReceiver : BroadcastReceiver() {
             }.isSuccess
         ) return
 
+        postResumeNotification(context)
+    }
+}
+
+internal fun postResumeNotification(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         val channel = "monitoring_boot_resume"
         manager.createNotificationChannel(NotificationChannel(channel, "통화 감시 다시 켜기", NotificationManager.IMPORTANCE_DEFAULT))
@@ -38,4 +43,3 @@ class MonitoringBootReceiver : BroadcastReceiver() {
                 .setContentIntent(openApp).setAutoCancel(true).build())
         }
     }
-}

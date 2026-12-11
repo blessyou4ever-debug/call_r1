@@ -617,22 +617,28 @@ class CallMonitoringForegroundService : Service() {
     private var mediaStoreObserver: ContentObserver? = null
     private var audioModeListener: Any? = null
     private var audioRecordingCallback: AudioManager.AudioRecordingCallback? = null
+    private var foregroundReady = false
 
     override fun onCreate() {
         super.onCreate()
+        foregroundReady = runCatching { startForegroundWithNotification() }.isSuccess
+        if (!foregroundReady) {
+            postResumeNotification(applicationContext)
+            stopSelf()
+            return
+        }
         initializeOrResetBaseline(applicationContext, forceResetToNow = false)
-        startForegroundWithNotification()
         startWatchingCallDirectories()
         registerMediaStoreObserver()
         registerCallEndTriggers()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!foregroundReady) return START_NOT_STICKY
         when (intent?.action) {
             ACTION_RESET_BASELINE, ACTION_RELOAD_DIRS -> {
                 initializeOrResetBaseline(applicationContext, forceResetToNow = true)
                 startWatchingCallDirectories()
-                startForegroundWithNotification()
             }
             ACTION_FORCE_SCAN_LATEST -> {
                 scheduleEventDrivenScan(applicationContext, delayMillis = 300L, isCallEndBurst = true)
